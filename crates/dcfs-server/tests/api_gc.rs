@@ -347,6 +347,74 @@ async fn an_upload_resumed_after_the_collector_ran_has_no_hole() {
     assert_eq!(fx.read_all(&file).await, b"committed-prefix-and-the-rest");
 }
 
+/// The same, when the abandoned write carried whole committed parts over: the
+/// collector takes only the parts the write added, so the version it leaves is
+/// not empty and is never purged. It must stop being the file's open write, or
+/// the resumed upload adds to it past the parts that were taken.
+#[tokio::test]
+async fn an_abandoned_write_over_whole_parts_resumes_without_a_hole() {
+    let fx = fixture().await;
+    let file = fx.create_file(b"whole.bin").await;
+    let part = TEST_CHUNK_SIZE as usize;
+
+    fx.write(&file, 0, &vec![b'a'; part]).await;
+    let (status, _) = send_bytes(
+        &fx.router,
+        "PUT",
+        &format!("/api/v1/nodes/{file}/data?offset={part}"),
+        vec![b'b'; part],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let report = fx.sweep().await;
+    assert_eq!(report.stagings_retired, 1);
+
+    let (_, node) = send(&fx.router, "GET", &format!("/api/v1/nodes/{file}"), None).await;
+    let resume_from = node["size"].as_u64().unwrap();
+    assert_eq!(resume_from, part as u64, "back to the committed part");
+
+    fx.write(&file, resume_from, &vec![b'c'; part]).await;
+    let mut want = vec![b'a'; part];
+    want.extend(vec![b'c'; part]);
+    assert_eq!(fx.read_all(&file).await, want);
+}
+
+/// A file longer than its committed version with no write open has lost the
+/// parts past the commit — a replica that had not caught up once made a write
+/// start over this way. Writing on would commit a file with a hole in it, so
+/// the write is refused and the file says where to resume from instead.
+#[tokio::test]
+async fn a_write_after_lost_uncommitted_parts_is_refused_not_holed() {
+    let fx = fixture().await;
+    let file = fx.create_file(b"lost.bin").await;
+    fx.write(&file, 0, b"committed-prefix").await;
+
+    // The size an earlier write left behind, with nothing open that holds it.
+    let id = uuid::Uuid::parse_str(&file).unwrap();
+    fx.repo
+        .update_node_attr(id, None, None, None, Some(80), None, None)
+        .await
+        .unwrap();
+
+    let (status, _) = send_bytes(
+        &fx.router,
+        "PUT",
+        &format!("/api/v1/nodes/{file}/data?offset=80"),
+        b"more".to_vec(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    let (_, node) = send(&fx.router, "GET", &format!("/api/v1/nodes/{file}"), None).await;
+    assert_eq!(
+        node["size"].as_u64(),
+        Some(16),
+        "back to the committed prefix"
+    );
+    assert_eq!(fx.read_all(&file).await, b"committed-prefix");
+}
+
 /// "Move to trash" in a file manager is a rename, not a delete: the file goes
 /// to `.Trash-1000/files/` on the same filesystem and is still very much
 /// there. Its bytes must stay with it — collecting them would empty a file the

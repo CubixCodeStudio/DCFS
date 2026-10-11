@@ -25,6 +25,7 @@ pub struct GcReport {
     pub nodes_purged: u64,
     pub sessions_purged: u64,
     pub sizes_corrected: u64,
+    pub stagings_retired: u64,
     /// Held by a webhook no longer configured, so left in place.
     pub objects_kept: u64,
 }
@@ -87,6 +88,10 @@ pub async fn collect_once(
         report.objects_deleted += 1;
     }
 
+    report.stagings_retired = repo
+        .retire_abandoned_staging(cutoff)
+        .await
+        .map_err(|e| e.to_string())?;
     report.versions_purged = repo
         .purge_empty_dead_versions(cutoff)
         .await
@@ -129,6 +134,7 @@ pub fn spawn(
                     nodes = report.nodes_purged,
                     sessions = report.sessions_purged,
                     sizes = report.sizes_corrected,
+                    retired = report.stagings_retired,
                     kept = report.objects_kept,
                     "gc swept"
                 ),

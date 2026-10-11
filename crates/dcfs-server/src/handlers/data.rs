@@ -315,10 +315,28 @@ pub async fn write_bytes(
         Ok(version) => version,
         Err(RepositoryError::NotFound) => {
             let base = node.current_version_id;
-            let chunk_size = match base {
-                Some(id) => state.repo.get_version(id).await?.chunk_size.max(1),
-                None => state.chunk_size as i64,
+            let (chunk_size, committed_size) = match base {
+                Some(id) => {
+                    let version = state.repo.get_version(id).await?;
+                    (version.chunk_size.max(1), version.size)
+                }
+                None => (state.chunk_size as i64, 0),
             };
+            // The file says it is longer than its committed version, yet no
+            // write is open: the parts past the commit were in a staging
+            // version that is gone. Starting a fresh one here would carry the
+            // longer size over the missing parts and commit a file with a hole
+            // in it. Give the file its real size back and refuse, so the
+            // writer asks again where to resume from.
+            if node.size > committed_size {
+                state
+                    .repo
+                    .update_node_attr(node_id, None, None, None, Some(committed_size), None, None)
+                    .await?;
+                return Err(AppError::conflict(format!(
+                    "uncommitted bytes past {committed_size} were lost; resume from there"
+                )));
+            }
             let version = state
                 .repo
                 .create_staging_version(node_id, base, chunk_size)

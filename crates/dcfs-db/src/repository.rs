@@ -335,6 +335,19 @@ pub trait MetadataRepository: Send + Sync + 'static {
     /// come back down, or the file reads as zero-filled past its real end.
     async fn reconcile_node_sizes(&self) -> Result<u64, RepositoryError>;
 
+    /// Give up on staging versions no write has touched since `older_than`.
+    ///
+    /// The collector takes the parts only such a version held, but parts it
+    /// carried over from the committed version stay, so it is never empty and
+    /// never purged. Left as staging it would still be the file's open write:
+    /// a resumed upload would add to it past the parts that were taken and
+    /// commit a file with a hole in it. Marked garbage, the file's size comes
+    /// back to its committed version and the next write starts afresh.
+    async fn retire_abandoned_staging(
+        &self,
+        older_than: DateTime<Utc>,
+    ) -> Result<u64, RepositoryError>;
+
     /// Attach a chunk to a version.
     async fn attach_chunk(
         &self,

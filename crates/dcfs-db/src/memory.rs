@@ -369,6 +369,20 @@ impl MetadataRepository for MemoryMetadataRepository {
         Ok(fixed)
     }
 
+    async fn retire_abandoned_staging(
+        &self,
+        older_than: DateTime<Utc>,
+    ) -> Result<u64, RepositoryError> {
+        let mut retired = 0;
+        for version in self.versions.write().values_mut() {
+            if version.state == "staging" && version.created_at < older_than {
+                version.state = "garbage".to_string();
+                retired += 1;
+            }
+        }
+        Ok(retired)
+    }
+
     async fn attach_chunk(
         &self,
         version_id: Uuid,

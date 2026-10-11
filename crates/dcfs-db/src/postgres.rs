@@ -378,14 +378,22 @@ fn version_from_row(row: &PgRow) -> FileVersionRecord {
 #[async_trait]
 impl MetadataRepository for PgRepository {
     async fn get_node(&self, id: Uuid) -> Result<NodeRecord, RepositoryError> {
+        // In a transaction, because a read/write splitting pooler such as pgDog
+        // sends a bare SELECT to a replica and a transaction to the primary.
+        // A write reads the node, its staging version and its parts, and must
+        // see what the previous request wrote a moment ago, not what a replica
+        // has replayed so far. The same goes for `get_version`,
+        // `get_chunk_range` and `find_open_staging_version`.
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
         let row = sqlx::query(&format!(
             "SELECT {NODE_COLUMNS} FROM nodes WHERE id = $1 AND deleted_at IS NULL"
         ))
         .bind(id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *tx)
         .await
         .map_err(db_err)?
         .ok_or(RepositoryError::NotFound)?;
+        tx.commit().await.map_err(db_err)?;
         Ok(node_from_row(&row))
     }
 
@@ -744,19 +752,22 @@ impl MetadataRepository for PgRepository {
         &self,
         node_id: Uuid,
     ) -> Result<FileVersionRecord, RepositoryError> {
-        // Read-your-own-write: a read/write splitting pooler can send this to
-        // a replica that has not replayed the INSERT yet, so a miss here is
-        // worth one more look before it becomes NotFound.
-        // format! builds a temporary the query would borrow, so it has to
-        // outlive the closure the retry loop calls more than once.
-        let sql = format!(
+        // Read-your-own-write, so on the primary (see `get_node`). A replica
+        // that has not replayed the INSERT yet answered "no staging version",
+        // the write started a second one from the committed manifest, and the
+        // parts already in the first were lost from the file.
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        let row = sqlx::query(&format!(
             "SELECT {VERSION_COLUMNS} FROM file_versions
              WHERE node_id = $1 AND state = 'staging'
              ORDER BY created_at DESC LIMIT 1"
-        );
-        let row = retrying(|| sqlx::query(&sql).bind(node_id).fetch_optional(&self.pool))
-            .await?
-            .ok_or(RepositoryError::NotFound)?;
+        ))
+        .bind(node_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_err)?
+        .ok_or(RepositoryError::NotFound)?;
+        tx.commit().await.map_err(db_err)?;
         Ok(version_from_row(&row))
     }
 
@@ -791,6 +802,23 @@ impl MetadataRepository for PgRepository {
                AND NOT EXISTS (SELECT 1 FROM file_versions s
                                WHERE s.node_id = n.id AND s.state = 'staging')",
         )
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(done.rows_affected())
+    }
+
+    async fn retire_abandoned_staging(
+        &self,
+        older_than: DateTime<Utc>,
+    ) -> Result<u64, RepositoryError> {
+        // created_at doubles as "last active" for a staging version: every
+        // write touches it (see `touch_staging_version`).
+        let done = sqlx::query(
+            "UPDATE file_versions SET state = 'garbage'
+             WHERE state = 'staging' AND created_at < $1",
+        )
+        .bind(older_than)
         .execute(&self.pool)
         .await
         .map_err(db_err)?;
@@ -860,7 +888,8 @@ impl MetadataRepository for PgRepository {
         last: i64,
     ) -> Result<Vec<FileChunkRecord>, RepositoryError> {
         // The primary key is (version_id, chunk_index), so this is an index
-        // range scan however large the file is.
+        // range scan however large the file is. On the primary: see `get_node`.
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
         let rows = sqlx::query(
             "SELECT version_id, chunk_index, logical_offset, plaintext_size, plaintext_hash, object_id
              FROM file_chunks
@@ -870,9 +899,10 @@ impl MetadataRepository for PgRepository {
         .bind(version_id)
         .bind(first)
         .bind(last)
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *tx)
         .await
         .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
         Ok(rows.iter().map(chunk_from_row).collect())
     }
 
@@ -1229,14 +1259,17 @@ impl MetadataRepository for PgRepository {
     }
 
     async fn get_version(&self, id: Uuid) -> Result<FileVersionRecord, RepositoryError> {
+        // On the primary: see `get_node`.
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
         let row = sqlx::query(&format!(
             "SELECT {VERSION_COLUMNS} FROM file_versions WHERE id = $1"
         ))
         .bind(id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *tx)
         .await
         .map_err(db_err)?
         .ok_or(RepositoryError::NotFound)?;
+        tx.commit().await.map_err(db_err)?;
         Ok(version_from_row(&row))
     }
 }
