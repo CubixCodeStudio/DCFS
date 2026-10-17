@@ -8,6 +8,15 @@
 
 use std::process::ExitCode;
 
+/// How long one request may take before it counts as failed.
+///
+/// Without a limit a request the server never answers waits forever: during a
+/// database failover an upload sat on one part for an hour and a half, neither
+/// failing nor moving on. A part is one chunk (16 MiB by default), which takes
+/// seconds on a working link, so five minutes only ever cuts off a stuck one;
+/// the retry, or a later `--resume`, carries on from there.
+const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+
 const HELP: &str = "\
 Usage: dcfs <command>
 
@@ -143,7 +152,10 @@ async fn status(mut args: impl Iterator<Item = String>) -> ExitCode {
         .ok();
 
     let server = server.trim_end_matches('/');
-    let http = reqwest::Client::new();
+    let http = reqwest::Client::builder()
+        .timeout(REQUEST_TIMEOUT)
+        .build()
+        .expect("an HTTP client with a timeout");
 
     match http.get(format!("{server}/health")).send().await {
         Ok(resp) if resp.status().is_success() => println!("health:    ok"),
@@ -266,7 +278,10 @@ async fn put(mut args: impl Iterator<Item = String>) -> ExitCode {
     };
 
     let server = server.trim_end_matches('/');
-    let http = reqwest::Client::new();
+    let http = reqwest::Client::builder()
+        .timeout(REQUEST_TIMEOUT)
+        .build()
+        .expect("an HTTP client with a timeout");
     let auth = |req: reqwest::RequestBuilder| req.bearer_auth(&token);
 
     // Send in the server's own part size, so each request is one part.
