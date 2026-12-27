@@ -249,9 +249,9 @@ PostgreSQL and in the backend. That is what makes the rest of this simple.
 
 **What it needs.** PostgreSQL 14+, a `MASTER_KEY` and an `API_TOKEN`, and
 somewhere to put bytes — `OBJECT_STORE_PATH` for a local directory, or
-`DISCORD_WEBHOOK_ID`/`DISCORD_WEBHOOK_TOKEN` (and `DISCORD_WEBHOOKS` for more
-than one). `dcfs-cli config-check` reads the environment the server would
-read and says what it would do, without starting it or touching the database.
+`DISCORD_WEBHOOKS` for Discord. `dcfs-cli config-check` reads the environment
+the server would read and says what it would do, without starting it or touching
+the database.
 
 **Secrets come from the environment, never from a file in the repo.** Losing
 `MASTER_KEY` loses every file: there is no key rotation in v0.1 and no way to
@@ -600,11 +600,12 @@ If the writer disappears first, the collector eventually drops the uncommitted
 parts and puts the file's size back to what its last committed version holds.
 
 **Several webhooks can share the load, one file at a time.** `DISCORD_WEBHOOKS`
-takes `id:token` pairs separated by commas, and `DISCORD_WEBHOOK_ID` /
-`DISCORD_WEBHOOK_TOKEN` is the first of them. Each webhook is rate limited on
-its own, so more of them raise the ceiling on concurrent uploads — measured, one
-webhook sustained 2.34 MB/s, which is what a 30 GB file took 3.8 hours to move
-through.
+takes `id:token` pairs separated by commas. The older `DISCORD_WEBHOOK_ID` /
+`DISCORD_WEBHOOK_TOKEN` pair is no longer read, and the server refuses to start
+while it is set: move it to the front of `DISCORD_WEBHOOKS`. Each webhook is
+rate limited on its own, so more of them raise the ceiling on concurrent uploads
+— measured, one webhook sustained 2.34 MB/s, which is what a 30 GB file took 3.8
+hours to move through.
 
 A file goes to one webhook in its entirety. Splitting it would buy nothing, as a
 single upload is bounded by the link rather than the webhook, and would scatter
@@ -846,13 +847,13 @@ them at a channel you do not mind writing to.
 
 Create a webhook in the channel's *Integrations* settings. The URL it gives you
 is `https://discord.com/api/webhooks/<id>/<token>` — the last two path segments
-are the two values below. **The token is a credential**: anyone holding it can
+are the `id:token` below. **The token is a credential**: anyone holding it can
 post to that channel, so keep it out of your shell history, your commits and
 your terminal scrollback.
 
 ```bash
 # git already ignores .env.*
-printf 'DISCORD_WEBHOOK_ID=...\nDISCORD_WEBHOOK_TOKEN=...\n' > .env.discord-test
+printf 'DISCORD_WEBHOOKS=<id>:<token>\n' > .env.discord-test
 chmod 600 .env.discord-test
 set -a; . ./.env.discord-test; set +a
 
@@ -860,7 +861,7 @@ cargo test -p dcfs-discord --test live_discord -- --test-threads=1
 DATABASE_URL=postgresql://... scripts/discord-e2e.sh
 ```
 
-Both skip cleanly when those variables are unset, and neither is part of CI. What they
+Both skip cleanly when that variable is unset, and neither is part of CI. What they
 covered on the run that has happened: a filesystem mounted with Discord as the object
 store, a 5 MB file copied as five 1 MiB attachments with a matching checksum, an
 unaligned overwrite, an unmount and remount, and `rm` followed by the collector deleting

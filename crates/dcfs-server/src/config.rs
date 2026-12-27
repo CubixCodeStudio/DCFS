@@ -51,11 +51,8 @@ pub struct Config {
     pub database_url: Option<Secret>,
     /// Shared bearer token every client must present.
     pub api_token: Option<Secret>,
-    /// Discord webhook credentials. The client posts attachments as a webhook,
-    /// which is what these are — not a bot token.
-    pub discord_webhook_id: Option<String>,
-    pub discord_webhook_token: Option<Secret>,
-    /// Extra webhooks, each `id:token`.
+    /// Discord webhooks, each `id:token`. The client posts attachments as a
+    /// webhook, which is what these are — not a bot token.
     ///
     /// Every webhook is rate limited on its own, so several of them raise the
     /// ceiling on how much can be uploaded at once. A file always goes to one
@@ -120,14 +117,20 @@ impl Config {
             }
             other => other.map(Secret),
         };
-        let discord_webhook_id = optional_var("DISCORD_WEBHOOK_ID")?;
-        let discord_webhook_token = optional_var("DISCORD_WEBHOOK_TOKEN")?.map(Secret);
-        // DISCORD_WEBHOOKS=id:token,id:token — the pair above is the first of
-        // them, kept because it is what every existing deployment sets.
-        let mut discord_webhooks = Vec::new();
-        if let (Some(id), Some(token)) = (&discord_webhook_id, &discord_webhook_token) {
-            discord_webhooks.push((id.clone(), Secret(token.expose().to_string())));
+        // Refused rather than ignored: a server that dropped this webhook would
+        // come up looking healthy and be unable to read what it holds.
+        for var in ["DISCORD_WEBHOOK_ID", "DISCORD_WEBHOOK_TOKEN"] {
+            if optional_var(var)?.is_some() {
+                return Err(ConfigError::Invalid {
+                    var,
+                    reason: "no longer supported; put the webhook first in \
+                             DISCORD_WEBHOOKS as id:token"
+                        .to_string(),
+                });
+            }
         }
+        // DISCORD_WEBHOOKS=id:token,id:token
+        let mut discord_webhooks: Vec<(String, Secret)> = Vec::new();
         for entry in optional_var("DISCORD_WEBHOOKS")?
             .unwrap_or_default()
             .split(',')
@@ -146,14 +149,6 @@ impl Config {
                 continue;
             }
             discord_webhooks.push((id.to_string(), Secret(token.to_string())));
-        }
-
-        if discord_webhook_id.is_some() != discord_webhook_token.is_some() {
-            return Err(ConfigError::Invalid {
-                var: "DISCORD_WEBHOOK_ID",
-                reason: "set both DISCORD_WEBHOOK_ID and DISCORD_WEBHOOK_TOKEN, or neither"
-                    .to_string(),
-            });
         }
 
         let master_key = match optional_var("MASTER_KEY")? {
@@ -273,8 +268,6 @@ impl Config {
         Ok(Self {
             database_url,
             api_token,
-            discord_webhook_id,
-            discord_webhook_token,
             discord_webhooks,
             master_key,
             server_addr,
@@ -329,11 +322,6 @@ impl fmt::Debug for Config {
             )
             .field("api_token", &self.api_token.as_ref().map(|_| "<redacted>"))
             .field("discord_webhooks", &self.discord_webhooks.len())
-            .field("discord_webhook_id", &self.discord_webhook_id)
-            .field(
-                "discord_webhook_token",
-                &self.discord_webhook_token.as_ref().map(|_| "<redacted>"),
-            )
             .field(
                 "master_key",
                 &self.master_key.as_ref().map(|_| "<redacted>"),
@@ -358,8 +346,6 @@ mod tests {
         let config = Config {
             database_url: Some(Secret("postgresql://u:p@host/db".to_string())),
             api_token: Some(Secret("token-value-that-is-long".to_string())),
-            discord_webhook_id: Some("123456".to_string()),
-            discord_webhook_token: Some(Secret("token-value".to_string())),
             discord_webhooks: vec![("123456".to_string(), Secret("token-value".to_string()))],
             master_key: Some([7u8; 32]),
             server_addr: SocketAddr::from(([127, 0, 0, 1], 8080)),
@@ -428,6 +414,28 @@ mod tests {
             !Config::from_env().unwrap().single_instance,
             "the database lock is the safe default"
         );
+
+        env::set_var("DISCORD_WEBHOOKS", " 111:tokenA, 222:tokenB,111:dup,");
+        let ids: Vec<_> = Config::from_env()
+            .unwrap()
+            .discord_webhooks
+            .into_iter()
+            .map(|(id, token)| format!("{id}={}", token.expose()))
+            .collect();
+        assert_eq!(ids, ["111=tokenA", "222=tokenB"]);
+
+        // The old pair stops the server even beside a valid list, and an empty
+        // one, as compose files pass it, does not.
+        for var in ["DISCORD_WEBHOOK_ID", "DISCORD_WEBHOOK_TOKEN"] {
+            env::set_var(var, "secret-value");
+            let err = Config::from_env().unwrap_err().to_string();
+            assert!(err.contains(var) && err.contains("DISCORD_WEBHOOKS"));
+            assert!(!err.contains("secret-value"));
+            env::set_var(var, "");
+            assert!(Config::from_env().is_ok());
+            env::remove_var(var);
+        }
+        env::remove_var("DISCORD_WEBHOOKS");
 
         // A chunk must still fit once sealed.
         env::set_var("CHUNK_SIZE", "4096");

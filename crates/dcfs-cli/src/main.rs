@@ -75,9 +75,9 @@ fn config_check() -> ExitCode {
     if config.api_token.is_none() {
         blocking.push("API_TOKEN is not set (openssl rand -hex 32)");
     }
-    let discord = config.discord_webhook_id.is_some() && config.discord_webhook_token.is_some();
+    let discord = !config.discord_webhooks.is_empty();
     if !discord && config.object_store_path.is_none() {
-        blocking.push("set OBJECT_STORE_PATH, or the DISCORD_WEBHOOK_* pair");
+        blocking.push("set OBJECT_STORE_PATH, or DISCORD_WEBHOOKS");
     }
 
     println!(

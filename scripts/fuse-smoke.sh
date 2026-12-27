@@ -116,7 +116,7 @@ check "unlink removes the file"
 # collector reported instead.
 collected=0
 for _ in $(seq 1 30); do
-    if [[ -n "${DISCORD_WEBHOOK_ID:-}" ]]; then
+    if [[ -n "${DISCORD_WEBHOOKS:-}" ]]; then
         # Strip colour: a log going to a file still carries escape codes, and
         # they sit between the field name and its value.
         sed $'s/\033\[[0-9;]*m//g' "$server_log" \

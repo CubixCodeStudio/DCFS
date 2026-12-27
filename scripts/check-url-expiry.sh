@@ -11,7 +11,8 @@ cd "$(dirname "$0")/.."
 
 [ -f .env.expiry-probe.json ] || { echo "no probe recorded; nothing to check" >&2; exit 1; }
 set -a; . ./.env.development; set +a
-HOOK="https://discord.com/api/v10/webhooks/${DISCORD_WEBHOOK_ID}/${DISCORD_WEBHOOK_TOKEN}"
+FIRST=${DISCORD_WEBHOOKS%%,*}  # the probe was posted by the first webhook
+HOOK="https://discord.com/api/v10/webhooks/${FIRST%%:*}/${FIRST#*:}"
 
 read -r MSG OLD_URL WANT_SHA EXPIRES <<<"$(python3 -c '
 import json

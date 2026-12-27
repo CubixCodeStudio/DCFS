@@ -34,7 +34,7 @@ unset URL
 if [ -n "$EXPECTED_ID" ] && [ "$ID" != "$EXPECTED_ID" ]; then
     echo "this is webhook $ID, not $EXPECTED_ID" >&2; exit 1
 fi
-if grep -qE "^DISCORD_WEBHOOK_ID=$ID\$|^DISCORD_WEBHOOKS=.*(^|[=,])$ID:" "$ENV_FILE"; then
+if grep -qE "^DISCORD_WEBHOOKS=(.*,)?$ID:" "$ENV_FILE"; then
     echo "webhook $ID is already configured" >&2; exit 1
 fi
 

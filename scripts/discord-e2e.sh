@@ -9,15 +9,15 @@
 # Credentials come from the environment and are never printed. Put them in a
 # file git already ignores and source it yourself:
 #
-#   printf 'DISCORD_WEBHOOK_ID=...\nDISCORD_WEBHOOK_TOKEN=...\n' > .env.discord-test
+#   printf 'DISCORD_WEBHOOKS=<id>:<token>\n' > .env.discord-test
 #   set -a; . ./.env.discord-test; set +a
 #   DATABASE_URL=postgresql://... scripts/discord-e2e.sh
 #
 # Linux only for the mount; without /dev/fuse it runs the HTTP half and says so.
 set -uo pipefail
 
-if [[ -z "${DISCORD_WEBHOOK_ID:-}" || -z "${DISCORD_WEBHOOK_TOKEN:-}" ]]; then
-    echo "SKIP: set DISCORD_WEBHOOK_ID and DISCORD_WEBHOOK_TOKEN to run this." >&2
+if [[ -z "${DISCORD_WEBHOOKS:-}" ]]; then
+    echo "SKIP: set DISCORD_WEBHOOKS to run this." >&2
     exit 0
 fi
 

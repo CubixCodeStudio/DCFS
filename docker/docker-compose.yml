@@ -50,8 +50,6 @@ services:
       MASTER_KEY: ${MASTER_KEY:?run the two openssl lines at the top of this file}
       API_TOKEN: ${API_TOKEN:?run the two openssl lines at the top of this file}
       # Set these in .env to store chunks on Discord instead of the volume.
-      DISCORD_WEBHOOK_ID: ${DISCORD_WEBHOOK_ID:-}
-      DISCORD_WEBHOOK_TOKEN: ${DISCORD_WEBHOOK_TOKEN:-}
       DISCORD_WEBHOOKS: ${DISCORD_WEBHOOKS:-}
       RUST_LOG: ${RUST_LOG:-info}
     ports:

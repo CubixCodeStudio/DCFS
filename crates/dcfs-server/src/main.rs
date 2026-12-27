@@ -47,8 +47,7 @@ async fn main() {
     let store: Arc<dyn ObjectStore> = if config.discord_webhooks.is_empty() {
         let Some(path) = config.object_store_path.clone() else {
             tracing::error!(
-                "set OBJECT_STORE_PATH, or DISCORD_WEBHOOK_ID and DISCORD_WEBHOOK_TOKEN: \
-                 chunks have to outlive the process"
+                "set OBJECT_STORE_PATH, or DISCORD_WEBHOOKS: chunks have to outlive the process"
             );
             std::process::exit(1);
         };

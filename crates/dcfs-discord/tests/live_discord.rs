@@ -1,6 +1,6 @@
 //! The object-store contract, against real Discord.
 //!
-//! Skipped unless `DISCORD_WEBHOOK_ID` and `DISCORD_WEBHOOK_TOKEN` are set.
+//! Skipped unless `DISCORD_WEBHOOKS` is set; the first `id:token` in it is used.
 //! This **posts real attachments** to the channel the webhook belongs to and
 //! deletes them again; point it at a channel you do not mind writing to.
 //!
@@ -20,11 +20,8 @@ use dcfs_objectstore::{ObjectLocator, ObjectStore, ObjectStoreError};
 
 /// Build a store against the real API, or `None` when no credentials are set.
 fn live_store() -> Option<DiscordObjectStore> {
-    let id = std::env::var("DISCORD_WEBHOOK_ID").ok()?;
-    let token = std::env::var("DISCORD_WEBHOOK_TOKEN").ok()?;
-    if id.trim().is_empty() || token.trim().is_empty() {
-        return None;
-    }
+    let webhooks = std::env::var("DISCORD_WEBHOOKS").ok()?;
+    let (id, token) = webhooks.split(',').next()?.trim().split_once(':')?;
     Some(DiscordObjectStore::new(DiscordClient::new(
         DiscordClientConfig::new(id, token),
     )))
@@ -35,7 +32,7 @@ macro_rules! store_or_skip {
         match live_store() {
             Some(store) => store,
             None => {
-                eprintln!("skipped: DISCORD_WEBHOOK_ID / DISCORD_WEBHOOK_TOKEN not set");
+                eprintln!("skipped: DISCORD_WEBHOOKS not set");
                 return;
             }
         }
