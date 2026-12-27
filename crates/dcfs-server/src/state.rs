@@ -1,12 +1,32 @@
 //! Application state shared across handlers.
 
 use dcfs_crypto::{EncryptionKey, KeyId};
-use dcfs_db::MetadataRepository;
+use dcfs_db::{FileChunkRecord, FileVersionRecord, MetadataRepository};
 use dcfs_objectstore::ObjectStore;
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::sync::Arc;
 use uuid::Uuid;
+
+/// What reads remember between requests, so that one against a distant
+/// database does not walk node, version and manifest a round trip at a time.
+///
+/// `manifest` holds committed versions only, and those never change. `current`
+/// can go stale, so it is only ever a guess at what to start fetching: every
+/// read still asks the database which version the file is on.
+///
+/// ponytail: both are emptied when full rather than evicted one by one; an LRU
+/// if a working set ever outgrows them.
+#[derive(Default)]
+pub struct ReadCache {
+    /// The committed version each file was last seen on.
+    pub current: HashMap<Uuid, FileVersionRecord>,
+    /// Pages of `MANIFEST_PAGE` parts, by version and page number.
+    pub manifest: HashMap<(Uuid, u64), Arc<Vec<FileChunkRecord>>>,
+}
+
+/// Parts per cached manifest page: 16 GiB of file at the default part size.
+pub const MANIFEST_PAGE: u64 = 1024;
 
 /// Shared application state.
 ///
@@ -41,6 +61,7 @@ pub struct AppState {
     /// lock on the node id; the commit guard keeps them correct meanwhile, just
     /// noisier.
     write_locks: Arc<Mutex<HashMap<Uuid, Arc<tokio::sync::Mutex<()>>>>>,
+    pub read_cache: Arc<Mutex<ReadCache>>,
 }
 
 impl AppState {
@@ -59,6 +80,7 @@ impl AppState {
             parallel_chunk_fetches: 8,
             api_token: None,
             write_locks: Arc::new(Mutex::new(HashMap::new())),
+            read_cache: Arc::default(),
         }
     }
 

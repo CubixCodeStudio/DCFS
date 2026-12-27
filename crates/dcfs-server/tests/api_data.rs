@@ -4,8 +4,11 @@ mod common;
 
 use axum::http::StatusCode;
 use common::{key, name, send, send_bytes};
-use dcfs_server::{create_server, TEST_CHUNK_SIZE};
+use dcfs_db::{MemoryMetadataRepository, MetadataRepository};
+use dcfs_objectstore::memory::MemoryObjectStore;
+use dcfs_server::{build_router, create_server, AppState, TEST_CHUNK_SIZE};
 use serde_json::json;
+use std::sync::Arc;
 
 const CS: u64 = TEST_CHUNK_SIZE;
 
@@ -569,4 +572,74 @@ async fn a_read_says_whether_its_bytes_are_settled() {
         Some("true"),
         "a committed version is immutable and may be kept"
     );
+}
+
+/// Reads start from the version a file was last seen on. Another server
+/// changing the file behind this one's back must never show through that.
+#[tokio::test]
+async fn a_remembered_version_never_outlives_a_change_made_elsewhere() {
+    let repo: Arc<dyn MetadataRepository> = Arc::new(MemoryMetadataRepository::new());
+    let store = Arc::new(MemoryObjectStore::new());
+    let reading = AppState::new(repo.clone(), store.clone(), [7; 32], CS);
+    let remembered = reading.read_cache.clone();
+    let reader = build_router(reading);
+    let writer = build_router(AppState::new(repo, store, [7; 32], CS));
+
+    let (_, root) = send(&reader, "GET", "/api/v1/nodes/root", None).await;
+    let (_, node) = send(
+        &writer,
+        "POST",
+        "/api/v1/nodes",
+        Some(json!({
+            "parent_id": root["id"], "name": name(b"shared.bin"), "kind": "File",
+            "mode": 0o100644, "uid": 1000, "gid": 1000, "idempotency_key": key(),
+        })),
+    )
+    .await;
+    let file = node["id"].as_str().unwrap().to_string();
+
+    let mut want: Vec<u8> = (0..CS * 3 + 17).map(|i| (i % 251) as u8).collect();
+    write_at(&writer, &file, 0, &want).await;
+    sync(&writer, &file).await;
+    assert_eq!(read_all(&reader, &file).await, want);
+    assert_eq!(remembered.lock().current.len(), 1, "now a guess exists");
+    assert_eq!(remembered.lock().manifest.len(), 1);
+
+    // Served from the guess, whole and in part, and clamped at the end.
+    assert_eq!(read_all(&reader, &file).await, want);
+    let path = |at: u64, len: u64| format!("/api/v1/nodes/{file}/data?offset={at}&size={len}");
+    let (_, part) = send_bytes(&reader, "GET", &path(CS - 3, 9), Vec::new()).await;
+    assert_eq!(part, want[CS as usize - 3..CS as usize + 6]);
+    let (_, tail) = send_bytes(&reader, "GET", &path(CS * 3 + 10, 999), Vec::new()).await;
+    assert_eq!(tail, want[CS as usize * 3 + 10..]);
+    let (_, past) = send_bytes(&reader, "GET", &path(CS * 9, 5), Vec::new()).await;
+    assert!(past.is_empty());
+
+    // Same length, different bytes: only the version says it changed.
+    want[CS as usize + 1] ^= 0xff;
+    write_at(
+        &writer,
+        &file,
+        CS + 1,
+        &want[CS as usize + 1..CS as usize + 2],
+    )
+    .await;
+    assert_eq!(read_all(&reader, &file).await, want, "an open write shows");
+    let (_, headers) = send_with_headers(&reader, &format!("/api/v1/nodes/{file}/data")).await;
+    assert_eq!(headers["x-dfs-committed"], "false");
+    sync(&writer, &file).await;
+    assert_eq!(read_all(&reader, &file).await, want, "so does its commit");
+
+    // Growing it.
+    write_at(&writer, &file, want.len() as u64, b"more").await;
+    want.extend_from_slice(b"more");
+    assert_eq!(read_all(&reader, &file).await, want);
+    sync(&writer, &file).await;
+    assert_eq!(read_all(&reader, &file).await, want);
+
+    let (status, _) = send(&writer, "DELETE", &format!("/api/v1/nodes/{file}"), None).await;
+    assert!(status.is_success());
+    let gone = format!("/api/v1/nodes/{file}/data");
+    let (status, _) = send_bytes(&reader, "GET", &gone, Vec::new()).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "deleted means gone");
 }

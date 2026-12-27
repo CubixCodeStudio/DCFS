@@ -12,12 +12,16 @@ use axum::{
 };
 use dcfs_core::ObjectId;
 use dcfs_crypto::{hash_data, open, open_range, seal, ChunkRange, EncryptedChunk};
-use dcfs_db::{CommitGuard, FileChunkRecord, RepositoryError};
+use dcfs_db::{CommitGuard, FileChunkRecord, FileVersionRecord, RepositoryError};
 use dcfs_objectstore::ObjectLocator;
 use serde::Deserialize;
+use std::sync::Arc;
 use uuid::Uuid;
 
-use crate::{error::AppError, state::AppState};
+use crate::{
+    error::AppError,
+    state::{AppState, MANIFEST_PAGE},
+};
 
 /// Tells a caching client whether these bytes came from a version that can
 /// still change.
@@ -174,21 +178,47 @@ pub async fn read_bytes(
     offset: Option<u64>,
     size: Option<u64>,
 ) -> Result<(Bytes, bool), AppError> {
-    let node = state.repo.get_node(node_id).await?;
+    let offset = offset.unwrap_or(0);
+
+    // Start fetching from the version this file was last seen on while asking
+    // whether it is still on it. The answer decides: anything but "same
+    // version, same size, nobody writing" discards the guess, so a read is as
+    // fresh as if it had asked first and only waited less.
+    let guess = state.read_cache.lock().current.get(&node_id).cloned();
+    let (node, staging, guessed) = tokio::join!(
+        state.repo.get_node(node_id),
+        state.repo.find_open_staging_version(node_id),
+        async {
+            let version = guess.as_ref()?;
+            let left = (version.size.max(0) as u64).checked_sub(offset)?;
+            let size = size.unwrap_or(left).min(left);
+            if size == 0 {
+                return None;
+            }
+            Some(read_version(state, version, true, offset, size).await)
+        }
+    );
+    let node = node?;
+    let staging = match staging {
+        Ok(version) => Some(version),
+        Err(RepositoryError::NotFound) => None,
+        Err(e) => return Err(e.into()),
+    };
+    if let (Some(version), None, Some(bytes)) = (&guess, &staging, guessed) {
+        if node.current_version_id == Some(version.id) && node.size == version.size {
+            return Ok((bytes?, true));
+        }
+    }
+
     if node.kind == "directory" {
         return Err(AppError::bad_request("cannot read a directory"));
     }
 
-    let query = ReadQuery { offset, size };
-    let offset = query.offset.unwrap_or(0);
     let file_size = node.size.max(0) as u64;
     if offset >= file_size {
         return Ok((Bytes::new(), true));
     }
-    let size = query
-        .size
-        .unwrap_or(file_size - offset)
-        .min(file_size - offset);
+    let size = size.unwrap_or(file_size - offset).min(file_size - offset);
     if size == 0 {
         return Ok((Bytes::new(), true));
     }
@@ -196,17 +226,34 @@ pub async fn read_bytes(
     // A write in progress builds one staging version and commits it on sync,
     // so that is where the newest bytes are. Reading only the committed
     // version would show a file that is being copied as empty.
-    let (version, committed) = match state.repo.find_open_staging_version(node_id).await {
-        Ok(working) => (working, false),
-        Err(RepositoryError::NotFound) => {
+    let (version, committed) = match staging {
+        Some(working) => (working, false),
+        None => {
             let Some(version_id) = node.current_version_id else {
                 // Size without a version means nothing exists yet.
                 return Ok((Bytes::new(), true));
             };
-            (state.repo.get_version(version_id).await?, true)
+            let version = state.repo.get_version(version_id).await?;
+            let mut cache = state.read_cache.lock();
+            if cache.current.len() >= 4096 {
+                cache.current.clear();
+            }
+            cache.current.insert(node_id, version.clone());
+            (version, true)
         }
-        Err(e) => return Err(e.into()),
     };
+    let bytes = read_version(state, &version, committed, offset, size).await?;
+    Ok((bytes, committed))
+}
+
+/// Read a range of one version. The range must not be empty.
+async fn read_version(
+    state: &AppState,
+    version: &FileVersionRecord,
+    committed: bool,
+    offset: u64,
+    size: u64,
+) -> Result<Bytes, AppError> {
     let version_id = version.id;
     let chunk_size = version.chunk_size.max(1) as u64;
 
@@ -214,10 +261,52 @@ pub async fn read_bytes(
     let last = (offset + size - 1) / chunk_size;
     // Only the chunks this range covers: a read costs the same whether the file
     // is a kilobyte or a terabyte.
-    let chunks = state
-        .repo
-        .get_chunk_range(version_id, first as i64, last as i64)
-        .await?;
+    let chunks = if committed {
+        // Committed manifests do not change, so whole pages of them are kept.
+        let mut chunks = Vec::new();
+        for page in first / MANIFEST_PAGE..=last / MANIFEST_PAGE {
+            let known = state
+                .read_cache
+                .lock()
+                .manifest
+                .get(&(version_id, page))
+                .cloned();
+            let records = match known {
+                Some(records) => records,
+                None => {
+                    let from = page * MANIFEST_PAGE;
+                    let records = Arc::new(
+                        state
+                            .repo
+                            .get_chunk_range(
+                                version_id,
+                                from as i64,
+                                (from + MANIFEST_PAGE - 1) as i64,
+                            )
+                            .await?,
+                    );
+                    let mut cache = state.read_cache.lock();
+                    if cache.manifest.len() >= 1024 {
+                        cache.manifest.clear();
+                    }
+                    cache.manifest.insert((version_id, page), records.clone());
+                    records
+                }
+            };
+            chunks.extend(
+                records
+                    .iter()
+                    .filter(|c| (first..=last).contains(&(c.chunk_index as u64)))
+                    .cloned(),
+            );
+        }
+        chunks
+    } else {
+        state
+            .repo
+            .get_chunk_range(version_id, first as i64, last as i64)
+            .await?
+    };
 
     // Fetch the parts a read spans at the same time. Over a backend where
     // every part is a network round trip, doing them one after another makes
@@ -262,7 +351,7 @@ pub async fn read_bytes(
         out.extend_from_slice(&piece);
     }
 
-    Ok((Bytes::from(out), committed))
+    Ok(Bytes::from(out))
 }
 
 /// `PUT /api/v1/nodes/:id/data?offset=` with the raw bytes as the body.

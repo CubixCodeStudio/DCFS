@@ -8,11 +8,20 @@ use async_trait::async_trait;
 use dcfs_core::ObjectId;
 use dcfs_db::{MetadataRepository, ObjectLocatorRecord, RepositoryError};
 use dcfs_discord::{DiscordLocator, LocatorStore};
+use parking_lot::Mutex;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 pub struct RepositoryLocatorStore {
     repo: Arc<dyn MetadataRepository>,
+    /// Locators already looked up. Where an object lives never changes; only
+    /// its link does, and a stale link is refreshed like an expired one.
+    ///
+    /// ponytail: emptied when full, tens of megabytes at the limit.
+    known: Mutex<HashMap<ObjectId, DiscordLocator>>,
 }
+
+const KNOWN_LIMIT: usize = 100_000;
 
 /// Names the backend, and which webhook of it, in the one column the schema
 /// has for the question: `discord` on its own, or `discord:<webhook id>`.
@@ -25,7 +34,18 @@ const BACKEND: &str = "discord";
 
 impl RepositoryLocatorStore {
     pub fn new(repo: Arc<dyn MetadataRepository>) -> Self {
-        Self { repo }
+        Self {
+            repo,
+            known: Mutex::default(),
+        }
+    }
+
+    fn remember(&self, locator: DiscordLocator) {
+        let mut known = self.known.lock();
+        if known.len() >= KNOWN_LIMIT {
+            known.clear();
+        }
+        known.insert(locator.object_id, locator);
     }
 }
 
@@ -46,10 +66,15 @@ impl LocatorStore for RepositoryLocatorStore {
                 size: locator.size as i64,
             })
             .await
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        self.remember(locator.clone());
+        Ok(())
     }
 
     async fn get(&self, id: ObjectId) -> Result<Option<DiscordLocator>, String> {
+        if let Some(locator) = self.known.lock().get(&id) {
+            return Ok(Some(locator.clone()));
+        }
         match self.repo.get_object_locator(*id.as_uuid()).await {
             Ok(record) => {
                 let webhook = record
@@ -57,16 +82,16 @@ impl LocatorStore for RepositoryLocatorStore {
                     .split_once(':')
                     .map(|(_, webhook)| webhook)
                     .unwrap_or_default();
-                Ok(Some(
-                    DiscordLocator::new(
-                        id,
-                        record.message_id,
-                        record.attachment_id,
-                        record.url,
-                        record.size.max(0) as u64,
-                    )
-                    .from_webhook(webhook),
-                ))
+                let locator = DiscordLocator::new(
+                    id,
+                    record.message_id,
+                    record.attachment_id,
+                    record.url,
+                    record.size.max(0) as u64,
+                )
+                .from_webhook(webhook);
+                self.remember(locator.clone());
+                Ok(Some(locator))
             }
             // An object nobody recorded is simply not there.
             Err(RepositoryError::NotFound) => Ok(None),
@@ -75,13 +100,22 @@ impl LocatorStore for RepositoryLocatorStore {
     }
 
     async fn set_url(&self, id: ObjectId, url: &str) -> Result<(), String> {
-        self.repo
-            .touch_object_url(*id.as_uuid(), url)
-            .await
-            .map_err(|e| e.to_string())
+        if let Some(locator) = self.known.lock().get_mut(&id) {
+            locator.url = url.to_string();
+        }
+        // The caller already has the link, and losing this write only costs
+        // one more refresh later, so the read does not wait for it.
+        let (repo, url) = (self.repo.clone(), url.to_string());
+        tokio::spawn(async move {
+            if let Err(e) = repo.touch_object_url(*id.as_uuid(), &url).await {
+                tracing::warn!(object_id = %id, "could not save a refreshed link: {e}");
+            }
+        });
+        Ok(())
     }
 
     async fn remove(&self, id: ObjectId) -> Result<(), String> {
+        self.known.lock().remove(&id);
         self.repo
             .delete_object_locator(*id.as_uuid())
             .await
