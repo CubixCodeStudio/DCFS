@@ -2,7 +2,7 @@
 #
 # Only the server and the operator CLI are built here: mounting is the FUSE
 # client's job and it belongs on a host with /dev/fuse, not in this image.
-FROM rust:1-slim AS build
+FROM rust:1.99-slim AS build
 
 # rustls throughout, so there is no OpenSSL to link against and nothing to
 # install beyond a C toolchain for the few crates that need one.
