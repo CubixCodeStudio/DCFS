@@ -21,6 +21,9 @@ bin="${CARGO_TARGET_DIR:-target}/$PROFILE"
 
 mnt=$(mktemp -d); work=$(mktemp -d)
 "$bin/dcfs-server" > /tmp/server.log 2>&1 &
+# Left running, it would hold the port against whatever runs next.
+server=$!
+trap 'fusermount3 -u "$mnt" 2>/dev/null; kill "$server"' EXIT
 for _ in $(seq 1 60); do curl -sf http://$SERVER_ADDR/health >/dev/null && break; sleep 1; done
 DCFS_TOKEN=$API_TOKEN "$bin/dcfs-fuse" "$mnt" --server http://$SERVER_ADDR --mode "${MODE:-stream}" > /tmp/fuse.log 2>&1 &
 for _ in $(seq 1 30); do mountpoint -q "$mnt" && break; sleep 1; done
