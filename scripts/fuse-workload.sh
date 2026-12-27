@@ -90,7 +90,7 @@ check $? "tar round trip preserving symlinks"
 rsync -a "$work/withlinks/" "$mnt/rsync-links/" >/dev/null 2>&1 && [ -L "$mnt/rsync-links/alias" ]; check $? "rsync -a preserves symlinks"
 tar -cf "$mnt/src.tar" -C "${REPO:-/src}" crates 2>/dev/null; check $? "tar create onto the mount"
 mkdir -p "$mnt/untar" && tar -xf "$mnt/src.tar" -C "$mnt/untar" 2>/dev/null; check $? "tar extract onto the mount"
-diff -r /src/crates "$mnt/untar/crates" >/dev/null 2>&1; check $? "extracted tree matches the original"
+diff -r "${REPO:-/src}"/crates "$mnt/untar/crates" >/dev/null 2>&1; check $? "extracted tree matches the original"
 s=$(t0); rsync -a "${REPO:-/src}"/crates/dcfs-core/ "$mnt/rsync-dest/" >/dev/null 2>&1; e=$(t0)
 diff -r "${REPO:-/src}"/crates/dcfs-core "$mnt/rsync-dest" >/dev/null 2>&1; check $? "rsync a source tree ($(el $s $e))"
 
