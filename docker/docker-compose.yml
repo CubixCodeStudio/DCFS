@@ -51,6 +51,10 @@ services:
       API_TOKEN: ${API_TOKEN:?run the two openssl lines at the top of this file}
       # Set these in .env to store chunks on Discord instead of the volume.
       DISCORD_WEBHOOKS: ${DISCORD_WEBHOOKS:-}
+      # Retired. Passed on only so the server sees them and refuses to start:
+      # without this an old .env would silently fall back to the local volume.
+      DISCORD_WEBHOOK_ID: ${DISCORD_WEBHOOK_ID:-}
+      DISCORD_WEBHOOK_TOKEN: ${DISCORD_WEBHOOK_TOKEN:-}
       RUST_LOG: ${RUST_LOG:-info}
     ports:
       - "8080:8080"
