@@ -65,6 +65,9 @@ pub struct BlockCache {
     state: Mutex<State>,
 }
 
+/// What a fetch hands back: the bytes, and whether they may be kept.
+type Fetched = (Vec<u8>, bool);
+
 impl BlockCache {
     /// Open the cache directory, discarding whatever a previous run left.
     ///
@@ -110,7 +113,7 @@ impl BlockCache {
     ) -> Result<Vec<u8>, E>
     where
         F: Fn(u64, u64) -> Fut,
-        Fut: std::future::Future<Output = Result<(Vec<u8>, bool), E>>,
+        Fut: std::future::Future<Output = Result<Fetched, E>>,
     {
         if size == 0 {
             return Ok(Vec::new());
@@ -142,7 +145,7 @@ impl BlockCache {
             .filter(|(_, block)| block.is_none())
             .map(|(slot, _)| slot)
             .collect::<Vec<_>>();
-        let fetched: Vec<(usize, Result<(Vec<u8>, bool), E>)> = stream::iter(misses)
+        let fetched: Vec<(usize, Result<Fetched, E>)> = stream::iter(misses)
             .map(|slot| {
                 let block_start = (first + slot as u64) * BLOCK_SIZE;
                 let fetch = &fetch;
@@ -342,9 +345,6 @@ mod tests {
     }
 
     /// A file of `size` bytes where byte i is (i % 251), plus a fetch counter.
-    /// What a fetch hands back: the bytes, and whether they may be kept.
-    type Fetched = (Vec<u8>, bool);
-
     fn source(
         size: u64,
     ) -> (

@@ -488,7 +488,9 @@ impl<C: ServerClient> Fs<C> {
                 inodes.high_water.contains_key(&ino),
             )
         };
-        let (version_id, file_size) = if locally_written || remembered.is_none() {
+        let (version_id, file_size) = if let (Some(seen), false) = (remembered, locally_written) {
+            seen
+        } else {
             let node = self.client.get_node(node_id).await?;
             let mut inodes = self.inodes.lock();
             inodes
@@ -499,8 +501,6 @@ impl<C: ServerClient> Fs<C> {
             // Files written through this mount therefore refresh metadata on
             // reads instead of risking a stale version cache key.
             (node.current_version_id, node.size)
-        } else {
-            remembered.expect("checked above")
         };
         let expected = size.min(file_size.saturating_sub(offset));
         if expected == 0 {

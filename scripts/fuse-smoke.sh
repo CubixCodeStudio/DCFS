@@ -16,8 +16,9 @@ export MASTER_KEY="${MASTER_KEY:-$(openssl rand -hex 32)}"
 export API_TOKEN="${API_TOKEN:-$(openssl rand -hex 32)}"
 export SERVER_ADDR="${SERVER_ADDR:-127.0.0.1:8080}"
 export OBJECT_STORE_PATH="${OBJECT_STORE_PATH:-$(mktemp -d)}"
-# Collect almost immediately, so the sweep is observable inside a test run.
-export GC_RETENTION_SECS="${GC_RETENTION_SECS:-1}"
+# Collect soon, so the sweep is observable inside a test run, but not so soon
+# that it takes a write still in progress here for an abandoned one.
+export GC_RETENTION_SECS="${GC_RETENTION_SECS:-5}"
 export RUST_LOG="${RUST_LOG:-info}"
 
 mnt=$(mktemp -d)

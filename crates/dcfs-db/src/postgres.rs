@@ -274,35 +274,6 @@ fn is_transient_sqlstate(code: Option<&str>, message: &str) -> bool {
     }
 }
 
-#[cfg(test)]
-mod transient_tests {
-    use super::is_transient_sqlstate;
-
-    #[test]
-    fn a_pooler_that_ran_out_of_connections_is_worth_another_try() {
-        // What pgDog sent when the database came back from a power cut: its
-        // pool had no connection ready yet, and the server exited on it.
-        assert!(is_transient_sqlstate(Some("58000"), "checkout timeout"));
-        assert!(is_transient_sqlstate(
-            Some("57P03"),
-            "the database system is starting up"
-        ));
-    }
-
-    #[test]
-    fn a_pooler_fault_that_is_not_a_timeout_is_reported() {
-        // pgDog uses 58000 for every internal error, so the code alone would
-        // retry faults that will fail the same way every time.
-        assert!(!is_transient_sqlstate(Some("58000"), "no such database"));
-        assert!(!is_transient_sqlstate(
-            Some("42P01"),
-            "relation does not exist"
-        ));
-        assert!(!is_transient_sqlstate(Some("23505"), "duplicate key value"));
-        assert!(!is_transient_sqlstate(None, "checkout timeout"));
-    }
-}
-
 /// Run `op` until it succeeds, fails for a non-transient reason, or runs out
 /// of attempts. Backoff doubles from 250 ms.
 async fn retrying<T, F, Fut>(mut op: F) -> Result<T, RepositoryError>
@@ -1271,5 +1242,34 @@ impl MetadataRepository for PgRepository {
         .ok_or(RepositoryError::NotFound)?;
         tx.commit().await.map_err(db_err)?;
         Ok(version_from_row(&row))
+    }
+}
+
+#[cfg(test)]
+mod transient_tests {
+    use super::is_transient_sqlstate;
+
+    #[test]
+    fn a_pooler_that_ran_out_of_connections_is_worth_another_try() {
+        // What pgDog sent when the database came back from a power cut: its
+        // pool had no connection ready yet, and the server exited on it.
+        assert!(is_transient_sqlstate(Some("58000"), "checkout timeout"));
+        assert!(is_transient_sqlstate(
+            Some("57P03"),
+            "the database system is starting up"
+        ));
+    }
+
+    #[test]
+    fn a_pooler_fault_that_is_not_a_timeout_is_reported() {
+        // pgDog uses 58000 for every internal error, so the code alone would
+        // retry faults that will fail the same way every time.
+        assert!(!is_transient_sqlstate(Some("58000"), "no such database"));
+        assert!(!is_transient_sqlstate(
+            Some("42P01"),
+            "relation does not exist"
+        ));
+        assert!(!is_transient_sqlstate(Some("23505"), "duplicate key value"));
+        assert!(!is_transient_sqlstate(None, "checkout timeout"));
     }
 }
