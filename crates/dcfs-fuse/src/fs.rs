@@ -390,9 +390,14 @@ impl<C: ServerClient> Filesystem for DiscordFs<C> {
         name: &OsStr,
         newparent: u64,
         newname: &OsStr,
-        _flags: u32,
+        flags: u32,
         reply: ReplyEmpty,
     ) {
+        // renameat2's exchange and no-replace. Taken for a plain rename, an
+        // exchange would throw one of the two files away.
+        if flags != 0 {
+            return reply.error(libc::EINVAL);
+        }
         let fs = self.fs.clone();
         let name = name.as_bytes().to_vec();
         let newname = newname.as_bytes().to_vec();

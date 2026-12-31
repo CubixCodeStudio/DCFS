@@ -100,6 +100,15 @@ mv "$mnt/docs/hello.txt" "$mnt/docs/nested/renamed.txt"
 [[ "$(cat "$mnt/docs/nested/renamed.txt")" == "hello dcfs" ]]
 check "rename moves the entry and keeps the bytes"
 
+# Swapping two files is not supported, and must not be taken for a plain rename,
+# which would throw one of them away. An mv too old for --exchange proves nothing.
+echo "one" > "$mnt/docs/one.txt"
+echo "two" > "$mnt/docs/two.txt"
+mv --exchange "$mnt/docs/one.txt" "$mnt/docs/two.txt" 2>/dev/null || true
+[[ "$(cat "$mnt/docs/one.txt" "$mnt/docs/two.txt" | sort | xargs)" == "one two" ]]
+rm "$mnt/docs/one.txt" "$mnt/docs/two.txt"
+check "a refused swap keeps both files"
+
 # A remount proves the data is durable in the metadata store, not in a cache.
 fusermount3 -u "$mnt"
 mount_fs
