@@ -19,32 +19,20 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 use tokio::runtime::Handle;
 
-/// How long the kernel may cache what we tell it.
-///
-/// The kernel treats an attribute reply as authoritative and shrinks its own
-/// idea of a file to match, then trusts that until this expires. Writes are
-/// buffered on this side, so a reply that lagged them made a freshly copied
-/// file read back truncated, with no error anywhere. The service guards
-/// against that by never reporting a size below the writes it has accepted;
-/// without that guard this has to be zero.
-///
-/// It is short because another client can commit a new version at any time,
-/// and `fuser` uses one value for both the name lookup and the attributes it
-/// carries.
-const TTL: Duration = Duration::from_secs(1);
-
 pub struct DiscordFs<C: ServerClient> {
     fs: Arc<Fs<C>>,
     handles: Arc<HandleTable>,
     rt: Handle,
+    ttl: Duration,
 }
 
 impl<C: ServerClient> DiscordFs<C> {
-    pub fn new(fs: Arc<Fs<C>>, rt: Handle) -> Self {
+    pub fn new(fs: Arc<Fs<C>>, rt: Handle, ttl: Duration) -> Self {
         Self {
             fs,
             handles: Arc::new(HandleTable::new()),
             rt,
+            ttl,
         }
     }
 }
@@ -105,10 +93,11 @@ impl<C: ServerClient> Filesystem for DiscordFs<C> {
 
     fn lookup(&mut self, _req: &Request, parent: u64, name: &OsStr, reply: ReplyEntry) {
         let fs = self.fs.clone();
+        let ttl = self.ttl;
         let name = name.as_bytes().to_vec();
         self.rt.spawn(async move {
             match fs.lookup(parent, &name).await {
-                Ok(attr) => reply.entry(&TTL, &to_file_attr(&attr), 0),
+                Ok(attr) => reply.entry(&ttl, &to_file_attr(&attr), 0),
                 Err(e) => reply.error(to_errno(&e)),
             }
         });
@@ -116,9 +105,10 @@ impl<C: ServerClient> Filesystem for DiscordFs<C> {
 
     fn getattr(&mut self, _req: &Request, ino: u64, reply: ReplyAttr) {
         let fs = self.fs.clone();
+        let ttl = self.ttl;
         self.rt.spawn(async move {
             match fs.getattr(ino).await {
-                Ok(attr) => reply.attr(&TTL, &to_file_attr(&attr)),
+                Ok(attr) => reply.attr(&ttl, &to_file_attr(&attr)),
                 Err(e) => reply.error(to_errno(&e)),
             }
         });
@@ -144,11 +134,12 @@ impl<C: ServerClient> Filesystem for DiscordFs<C> {
         reply: ReplyAttr,
     ) {
         let fs = self.fs.clone();
+        let ttl = self.ttl;
         let atime = atime.map(from_time_or_now);
         let mtime = mtime.map(from_time_or_now);
         self.rt.spawn(async move {
             match fs.setattr(ino, mode, uid, gid, size, mtime, atime).await {
-                Ok(attr) => reply.attr(&TTL, &to_file_attr(&attr)),
+                Ok(attr) => reply.attr(&ttl, &to_file_attr(&attr)),
                 Err(e) => reply.error(to_errno(&e)),
             }
         });
@@ -196,6 +187,7 @@ impl<C: ServerClient> Filesystem for DiscordFs<C> {
         reply: ReplyCreate,
     ) {
         let fs = self.fs.clone();
+        let ttl = self.ttl;
         let handles = self.handles.clone();
         let name = name.as_bytes().to_vec();
         let (uid, gid) = (req.uid(), req.gid());
@@ -209,7 +201,7 @@ impl<C: ServerClient> Filesystem for DiscordFs<C> {
                     // The last argument is FUSE's FOPEN_* set, not the caller's
                     // O_* flags: passing the open flags through here turns on
                     // FOPEN_DIRECT_IO and friends by accident.
-                    reply.created(&TTL, &to_file_attr(&attr), 0, fh, 0);
+                    reply.created(&ttl, &to_file_attr(&attr), 0, fh, 0);
                 }
                 Err(e) => reply.error(to_errno(&e)),
             }
@@ -226,6 +218,7 @@ impl<C: ServerClient> Filesystem for DiscordFs<C> {
         reply: ReplyEntry,
     ) {
         let fs = self.fs.clone();
+        let ttl = self.ttl;
         let name = name.as_bytes().to_vec();
         let (uid, gid) = (req.uid(), req.gid());
         self.rt.spawn(async move {
@@ -233,7 +226,7 @@ impl<C: ServerClient> Filesystem for DiscordFs<C> {
                 .create(parent, &name, NodeKind::Directory, mode, uid, gid)
                 .await
             {
-                Ok(attr) => reply.entry(&TTL, &to_file_attr(&attr), 0),
+                Ok(attr) => reply.entry(&ttl, &to_file_attr(&attr), 0),
                 Err(e) => reply.error(to_errno(&e)),
             }
         });
@@ -248,6 +241,7 @@ impl<C: ServerClient> Filesystem for DiscordFs<C> {
         reply: ReplyEntry,
     ) {
         let fs = self.fs.clone();
+        let ttl = self.ttl;
         let name = link_name.as_bytes().to_vec();
         // Targets are raw bytes, not text: a link may point anywhere, valid
         // UTF-8 or not, existing or not.
@@ -255,7 +249,7 @@ impl<C: ServerClient> Filesystem for DiscordFs<C> {
         let (uid, gid) = (req.uid(), req.gid());
         self.rt.spawn(async move {
             match fs.symlink(parent, &name, &target, uid, gid).await {
-                Ok(attr) => reply.entry(&TTL, &to_file_attr(&attr), 0),
+                Ok(attr) => reply.entry(&ttl, &to_file_attr(&attr), 0),
                 Err(e) => reply.error(to_errno(&e)),
             }
         });
@@ -343,7 +337,14 @@ impl<C: ServerClient> Filesystem for DiscordFs<C> {
         });
     }
 
-    fn flush(&mut self, _req: &Request, ino: u64, _fh: u64, _lock_owner: u64, reply: ReplyEmpty) {
+    fn flush(&mut self, _req: &Request, ino: u64, fh: u64, _lock_owner: u64, reply: ReplyEmpty) {
+        // The kernel calls this on every close. Nothing can have been written
+        // through a handle opened only for reading, so there is nothing to send
+        // and no reason for the close to wait on the server.
+        if self.handles.get(fh).is_some_and(|handle| !handle.writable) {
+            reply.ok();
+            return;
+        }
         let fs = self.fs.clone();
         self.rt.spawn(async move {
             match fs.fsync(ino).await {

@@ -57,10 +57,35 @@ got=$(sha256sum < "$mnt/through-outage.bin" 2>/dev/null | cut -d' ' -f1)
 size=$(stat -c %s "$mnt/through-outage.bin" 2>/dev/null)
 echo "retries logged by the client: $(grep -c 'retrying' /tmp/fuse.log)"
 
-if [ "$rc" = 0 ] && [ "$got" = "$want" ]; then
-    echo "PASS  30 MB copy survived the server restarting mid-copy (size $size)"
+if [ "$rc" != 0 ] || [ "$got" != "$want" ]; then
+    echo "FAIL  cp_exit=$rc size=$size err=$(cat /tmp/cp.err)" >&2
+    echo "      want ${want:0:16} got ${got:0:16}" >&2
+    exit 1
+fi
+echo "PASS  30 MB copy survived the server restarting mid-copy (size $size)"
+
+# Read-only with a long --attr-ttl: once read, a file has to stay readable with
+# no server at all. The short default is mounted beside it to show that the
+# option is what makes the difference.
+if "$bin/dcfs-fuse" "$mnt" --attr-ttl 60 >/dev/null 2>&1; then
+    echo "FAIL  a long --attr-ttl was accepted on a writable mount" >&2; exit 1
+fi
+fusermount3 -u "$mnt"
+mkdir "$work/long" "$work/short"
+for name in long short; do
+    [ $name = long ] && ttl=3600 || ttl=1
+    DCFS_TOKEN=$API_TOKEN "$bin/dcfs-fuse" "$work/$name" --server http://$SERVER_ADDR \
+        --read-only --attr-ttl $ttl --cache-dir "$work/cache-$name" > /tmp/fuse-$name.log 2>&1 &
+    for _ in $(seq 1 30); do mountpoint -q "$work/$name" && break; sleep 1; done
+    sha256sum < "$work/$name/through-outage.bin" > /dev/null
+done
+pkill -f "$bin/dcfs-server"; sleep 2
+got=$(timeout 5 sha256sum "$work/long/through-outage.bin" 2>/dev/null | cut -d' ' -f1)
+timeout 3 stat "$work/short/through-outage.bin" >/dev/null 2>&1 && short=answered || short=waited
+fusermount3 -uz "$work/long"; fusermount3 -uz "$work/short"
+if [ "$got" = "$want" ] && [ "$short" = waited ]; then
+    echo "PASS  a file already read stays readable without the server (--attr-ttl 3600)"
     exit 0
 fi
-echo "FAIL  cp_exit=$rc size=$size err=$(cat /tmp/cp.err)" >&2
-echo "      want ${want:0:16} got ${got:0:16}" >&2
+echo "FAIL  without the server: long gave ${got:0:16}, short $short" >&2
 exit 1

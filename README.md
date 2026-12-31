@@ -325,6 +325,13 @@ mode is stream mode that never evicts, plus a background walk that reads every
 file once. The mount is usable immediately in either mode — anything not
 mirrored yet is fetched on demand.
 
+Names, sizes and times are asked for again after one second, so a change made on
+another machine shows up at once. For files that never change once written, a
+read-only mount can trust them longer with `--attr-ttl SECS`: opening a file then
+costs no round trip, and what is already cached stays readable while the server
+is away. The price is that a file deleted or replaced elsewhere can keep its old
+name and size here for that long.
+
 `--cache-dir` chooses where blocks live (default a per-process directory under
 `$TMPDIR`, removed on unmount). **Cached blocks are plaintext** — decryption
 happens on the server — so put the cache directory somewhere only you can read.
@@ -537,7 +544,7 @@ cargo flamegraph --bin dcfs-server
 | `dcfs-fuse` unit tests | Block cache: fetch-once, block stitching, LRU eviction, version invalidation |
 | `scripts/fuse-smoke.sh` | A real mount driven by `cp`, `dd`, `mv`, `rm`, with checksums. `MODE=mirror` runs the same suite mirrored |
 | `scripts/fuse-workload.sh` | A real mount driven by git, sqlite, tar, rsync, symlinks, a 50 MB file and 8 concurrent writers |
-| `scripts/fuse-outage.sh` | The server killed and restarted in the middle of a 30 MB copy |
+| `scripts/fuse-outage.sh` | The server killed and restarted in the middle of a 30 MB copy, then reads with no server at all |
 | `dcfs-discord/tests/live_discord.rs` | The object-store contract against **real Discord** |
 | `scripts/discord-e2e.sh` | A server backed by **real Discord**: write, restart, read, partial read, delete |
 

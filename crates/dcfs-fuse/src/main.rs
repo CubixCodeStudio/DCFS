@@ -15,6 +15,7 @@ fn main() {
     let token = std::env::var("DCFS_TOKEN").ok();
     let mut allow_other = false;
     let mut read_only = false;
+    let mut attr_ttl = dcfs_fuse::DEFAULT_ATTR_TTL;
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -35,6 +36,10 @@ fn main() {
                 Some(value) => cache_size = Some(value),
                 None => fail("--cache-size needs a byte count"),
             },
+            "--attr-ttl" => match args.next().and_then(|v| v.parse().ok()) {
+                Some(secs) => attr_ttl = std::time::Duration::from_secs(secs),
+                None => fail("--attr-ttl needs a number of seconds"),
+            },
             "--allow-other" => allow_other = true,
             "--read-only" | "-r" => read_only = true,
             "-h" | "--help" => {
@@ -49,6 +54,11 @@ fn main() {
     let Some(mountpoint) = mountpoint else {
         fail("no mountpoint given; try --help");
     };
+
+    // A writer relies on the short default to see its own and others' changes.
+    if attr_ttl > dcfs_fuse::DEFAULT_ATTR_TTL && !read_only {
+        fail("--attr-ttl above 1 needs --read-only");
+    }
 
     let cache_size: u64 = match cache_size.as_deref() {
         None => 1024 * 1024 * 1024,
@@ -91,6 +101,7 @@ fn main() {
         cache_dir: &cache_dir,
         allow_other,
         read_only,
+        attr_ttl,
     });
 }
 
@@ -104,6 +115,10 @@ Options:
   --cache-dir PATH  Where cached file contents live. $DCFS_CACHE_DIR
   --cache-size N    Stream-mode cache budget in bytes, default 1073741824 (1 GiB).
                     $DCFS_CACHE_SIZE
+  --attr-ttl SECS   How long names, sizes and times are trusted before asking the
+                    server again, default 1. Raise it only where files never
+                    change once written: a change made elsewhere, a delete
+                    included, can go unnoticed for this long
   --read-only, -r   Mount read-only
   --allow-other     Let other users reach the mount
 
@@ -131,6 +146,7 @@ struct Options<'a> {
     cache_dir: &'a str,
     allow_other: bool,
     read_only: bool,
+    attr_ttl: std::time::Duration,
 }
 
 fn fail(message: &str) -> ! {
@@ -224,7 +240,7 @@ fn run(options: Options) {
         options.server,
         options.mountpoint
     );
-    let adapter = DiscordFs::new(fs, runtime.handle().clone());
+    let adapter = DiscordFs::new(fs, runtime.handle().clone(), options.attr_ttl);
     let result = fuser::mount2(adapter, options.mountpoint, &mount_options);
 
     // The cache is plaintext and process-scoped; do not leave it behind.
