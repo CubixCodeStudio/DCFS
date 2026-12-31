@@ -137,11 +137,28 @@ fn default_retry() -> dcfs_core::RetryConfig {
         .with_jitter(true)
 }
 
+/// How long one attempt at a lookup or a listing may take.
+///
+/// reqwest waits forever by default, and a server whose own database connection
+/// died mid-query says nothing at all: no error, so nothing to retry. The
+/// kernel holds the directory while it waits, so one such listing blocks every
+/// other process that touches it until the mount is restarted.
+const METADATA_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// The same for file contents, which the server may have to fetch from Discord
+/// piece by piece, with retries of its own.
+const DATA_TIMEOUT: Duration = Duration::from_secs(120);
+
 /// HTTP client implementation.
+///
+/// Only reads are timed. A write that is slow may still be running on the
+/// server, and sending it again beside itself is not known to be safe.
 pub struct HttpClient {
     client: reqwest::Client,
     base_url: String,
     retry: dcfs_core::RetryConfig,
+    metadata_timeout: Duration,
+    data_timeout: Duration,
 }
 
 impl HttpClient {
@@ -170,12 +187,21 @@ impl HttpClient {
                 .expect("failed to build the HTTP client"),
             base_url: base_url.into(),
             retry: default_retry(),
+            metadata_timeout: METADATA_TIMEOUT,
+            data_timeout: DATA_TIMEOUT,
         }
     }
 
     /// Replace the retry policy. Tests use this to keep the backoff short.
     pub fn with_retry(mut self, retry: dcfs_core::RetryConfig) -> Self {
         self.retry = retry;
+        self
+    }
+
+    /// Replace how long a read may take. Tests use this to keep the wait short.
+    pub fn with_timeouts(mut self, metadata: Duration, data: Duration) -> Self {
+        self.metadata_timeout = metadata;
+        self.data_timeout = data;
         self
     }
 
@@ -246,7 +272,10 @@ fn unexpected(method: &str, url: &str, status: u16) -> ClientError {
 impl ServerClient for HttpClient {
     async fn fs_info(&self) -> Result<FsInfoResponse, ClientError> {
         let url = self.url("/fs");
-        let (resp, _) = send_retrying(&self.retry, &url, || self.client.get(&url)).await?;
+        let (resp, _) = send_retrying(&self.retry, &url, || {
+            self.client.get(&url).timeout(self.metadata_timeout)
+        })
+        .await?;
         match resp.status().as_u16() {
             200 => resp
                 .json()
@@ -259,7 +288,10 @@ impl ServerClient for HttpClient {
 
     async fn get_node(&self, node_id: Uuid) -> Result<NodeResponse, ClientError> {
         let url = self.url(&format!("/nodes/{}", node_id));
-        let (resp, _) = send_retrying(&self.retry, &url, || self.client.get(&url)).await?;
+        let (resp, _) = send_retrying(&self.retry, &url, || {
+            self.client.get(&url).timeout(self.metadata_timeout)
+        })
+        .await?;
 
         match resp.status().as_u16() {
             200 => resp
@@ -276,7 +308,10 @@ impl ServerClient for HttpClient {
         // ponytail: only used for "/" at mount time, so the path is not
         // percent-encoded; encode it here before resolving arbitrary paths.
         let url = self.url(&format!("/nodes/resolve?path={}", path));
-        let (resp, _) = send_retrying(&self.retry, &url, || self.client.get(&url)).await?;
+        let (resp, _) = send_retrying(&self.retry, &url, || {
+            self.client.get(&url).timeout(self.metadata_timeout)
+        })
+        .await?;
 
         match resp.status().as_u16() {
             200 => resp
@@ -292,7 +327,10 @@ impl ServerClient for HttpClient {
     async fn find_child(&self, parent_id: Uuid, name: &[u8]) -> Result<NodeResponse, ClientError> {
         let encoded = dcfs_protocol::NameBytes(name.to_vec()).to_base64();
         let url = self.url(&format!("/nodes/{parent_id}/children/{encoded}"));
-        let (resp, _) = send_retrying(&self.retry, &url, || self.client.get(&url)).await?;
+        let (resp, _) = send_retrying(&self.retry, &url, || {
+            self.client.get(&url).timeout(self.metadata_timeout)
+        })
+        .await?;
         match resp.status().as_u16() {
             200 => resp
                 .json()
@@ -323,7 +361,10 @@ impl ServerClient for HttpClient {
             url.push_str(&params.join("&"));
         }
 
-        let (resp, _) = send_retrying(&self.retry, &url, || self.client.get(&url)).await?;
+        let (resp, _) = send_retrying(&self.retry, &url, || {
+            self.client.get(&url).timeout(self.metadata_timeout)
+        })
+        .await?;
 
         match resp.status().as_u16() {
             200 => resp
@@ -443,7 +484,10 @@ impl ServerClient for HttpClient {
             "/nodes/{}/data?offset={}&size={}",
             node_id, offset, size
         ));
-        let (resp, _) = send_retrying(&self.retry, &url, || self.client.get(&url)).await?;
+        let (resp, _) = send_retrying(&self.retry, &url, || {
+            self.client.get(&url).timeout(self.data_timeout)
+        })
+        .await?;
 
         match resp.status().as_u16() {
             200 => resp
@@ -467,7 +511,10 @@ impl ServerClient for HttpClient {
             "/nodes/{}/data?offset={}&size={}",
             node_id, offset, size
         ));
-        let (resp, _) = send_retrying(&self.retry, &url, || self.client.get(&url)).await?;
+        let (resp, _) = send_retrying(&self.retry, &url, || {
+            self.client.get(&url).timeout(self.data_timeout)
+        })
+        .await?;
 
         match resp.status().as_u16() {
             200 => {

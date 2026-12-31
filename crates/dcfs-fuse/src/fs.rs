@@ -10,8 +10,8 @@ use crate::handle::HandleTable;
 use crate::service::{Attr, Fs};
 use dcfs_core::NodeKind;
 use fuser::{
-    FileAttr, FileType, Filesystem, ReplyAttr, ReplyCreate, ReplyData, ReplyDirectory, ReplyEmpty,
-    ReplyEntry, ReplyOpen, ReplyWrite, Request, TimeOrNow,
+    FileAttr, FileType, Filesystem, KernelConfig, ReplyAttr, ReplyCreate, ReplyData,
+    ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyOpen, ReplyWrite, Request, TimeOrNow,
 };
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
@@ -95,6 +95,14 @@ fn from_time_or_now(t: TimeOrNow) -> chrono::DateTime<chrono::Utc> {
 }
 
 impl<C: ServerClient> Filesystem for DiscordFs<C> {
+    fn init(&mut self, _req: &Request, config: &mut KernelConfig) -> Result<(), libc::c_int> {
+        // Without this the kernel lets one lookup or listing at a time into a
+        // directory, so a single slow one blocks everything else that names a
+        // file there. A kernel too old to offer it keeps the old behaviour.
+        let _ = config.add_capabilities(fuser::consts::FUSE_PARALLEL_DIROPS);
+        Ok(())
+    }
+
     fn lookup(&mut self, _req: &Request, parent: u64, name: &OsStr, reply: ReplyEntry) {
         let fs = self.fs.clone();
         let name = name.as_bytes().to_vec();

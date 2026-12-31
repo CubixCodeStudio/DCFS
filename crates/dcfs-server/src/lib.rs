@@ -22,6 +22,41 @@ use axum::{
 use dcfs_db::{MemoryMetadataRepository, MetadataRepository};
 use dcfs_objectstore::{memory::MemoryObjectStore, ObjectStore};
 use std::sync::Arc;
+use std::time::Duration;
+
+/// How long a lookup or a listing may take before the client is told to retry.
+///
+/// Shorter than the FUSE client's own limit, so it hears an answer.
+const METADATA_READ_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Answer 503 to a metadata read that is taking too long.
+///
+/// A database connection whose link dropped mid-query has nothing in flight to
+/// time out, so the query waits forever and the client with it. Dropping the
+/// handler hands the connection back to the pool, whose check on return either
+/// revives it or discards it. Only reads: a cut-off write may have happened.
+/// Contents are left alone too, since fetching them from Discord can take long.
+async fn limit_metadata_reads(
+    State(limit): State<Duration>,
+    request: axum::extract::Request,
+    next: middleware::Next,
+) -> axum::response::Response {
+    let path = request.uri().path();
+    if request.method() != axum::http::Method::GET
+        || path.ends_with("/data")
+        || path.starts_with("/api/v1/objects/")
+    {
+        return next.run(request).await;
+    }
+    let path = path.to_string();
+    match tokio::time::timeout(limit, next.run(request)).await {
+        Ok(response) => response,
+        Err(_) => {
+            tracing::warn!("{path} gave no answer within {limit:?}");
+            axum::response::IntoResponse::into_response(axum::http::StatusCode::SERVICE_UNAVAILABLE)
+        }
+    }
+}
 
 pub use error::AppError;
 pub use state::AppState;
@@ -41,10 +76,16 @@ async fn serve_dav(
 /// Health endpoints sit outside the auth layer so a probe does not need the
 /// token; everything under `/api` requires it.
 pub fn build_router(state: AppState) -> Router {
-    let api = api_routes(state.clone()).layer(middleware::from_fn_with_state(
-        state.clone(),
-        auth::require_token,
-    ));
+    let api = api_routes(state.clone())
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            auth::require_token,
+        ))
+        // Outermost, because checking a session token reads the database too.
+        .layer(middleware::from_fn_with_state(
+            METADATA_READ_TIMEOUT,
+            limit_metadata_reads,
+        ));
 
     // Minting and revoking credentials needs the bootstrap token, so a leaked
     // session cannot extend or replace itself.
@@ -172,4 +213,42 @@ pub fn create_server() -> Router {
     let repo: Arc<dyn MetadataRepository> = Arc::new(MemoryMetadataRepository::new());
     let store: Arc<dyn ObjectStore> = Arc::new(MemoryObjectStore::new());
     build_router(AppState::new(repo, store, [0x42; 32], TEST_CHUNK_SIZE))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::{Request, StatusCode};
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn only_a_metadata_read_is_cut_off() {
+        let slow = || async { tokio::time::sleep(Duration::from_millis(300)).await };
+        let app = Router::new()
+            .route("/api/v1/nodes/:id/children", get(slow).post(slow))
+            .route("/api/v1/nodes/:id/data", get(slow))
+            .route("/api/v1/objects/:id", get(slow))
+            .layer(middleware::from_fn_with_state(
+                Duration::from_millis(20),
+                limit_metadata_reads,
+            ));
+        for (method, path, expected) in [
+            (
+                "GET",
+                "/api/v1/nodes/1/children",
+                StatusCode::SERVICE_UNAVAILABLE,
+            ),
+            ("POST", "/api/v1/nodes/1/children", StatusCode::OK),
+            ("GET", "/api/v1/nodes/1/data", StatusCode::OK),
+            ("GET", "/api/v1/objects/1", StatusCode::OK),
+        ] {
+            let request = Request::builder()
+                .method(method)
+                .uri(path)
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), expected, "{method} {path}");
+        }
+    }
 }

@@ -47,7 +47,8 @@ sqlx = { version = "0.7", features = ["runtime-tokio-rustls", "postgres", "uuid"
 clap = { version = "4.5", features = ["derive", "env"] }
 toml = "0.8"
 bytes = "1.5"
-fuser = "0.14"
+# abi-7-25 is the first with FUSE_PARALLEL_DIROPS, which fs.rs asks for.
+fuser = { version = "0.14", features = ["abi-7-25"] }
 prometheus = "0.13"
 chrono = { version = "0.4", features = ["serde"] }
 async-trait = "0.1"

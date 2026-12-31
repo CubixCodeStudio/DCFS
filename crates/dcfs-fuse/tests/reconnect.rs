@@ -222,3 +222,62 @@ async fn an_outage_that_does_not_end_still_returns_an_error() {
         "waited far too long: {elapsed:?}"
     );
 }
+
+/// A server that takes the first `silent` requests and never answers them, the
+/// way one does when its own database connection has died underneath it. Later
+/// requests get `body`.
+async fn silent_then_answering(silent: usize, body: String) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            assert_ne!(socket.read(&mut [0; 4096]).await.unwrap(), 0);
+            if held.len() < silent {
+                held.push(socket);
+                continue;
+            }
+            let answer = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+                 content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(answer.as_bytes()).await.unwrap();
+        }
+    });
+    base
+}
+
+#[tokio::test]
+async fn a_listing_the_server_never_answers_is_asked_again() {
+    let base =
+        silent_then_answering(1, json!({ "children": [], "has_more": false }).to_string()).await;
+    let client = client(&base).with_timeouts(Duration::from_millis(100), Duration::from_secs(5));
+
+    let listing = tokio::time::timeout(
+        Duration::from_secs(5),
+        client.list_children(Uuid::new_v4(), None, None),
+    )
+    .await
+    .expect("the listing hung on a server that went silent");
+    assert!(listing.unwrap().children.is_empty());
+}
+
+#[tokio::test]
+async fn a_server_that_stays_silent_ends_in_an_error() {
+    let base = silent_then_answering(usize::MAX, String::new()).await;
+    let client = client(&base).with_timeouts(Duration::from_millis(50), Duration::from_millis(50));
+
+    let results = tokio::time::timeout(Duration::from_secs(5), async {
+        (
+            client.get_node(Uuid::new_v4()).await.map(drop),
+            client.read_file(Uuid::new_v4(), 0, 1).await.map(drop),
+        )
+    })
+    .await
+    .expect("a request hung on a server that went silent");
+    assert!(matches!(results.0, Err(ClientError::Http(_))));
+    assert!(matches!(results.1, Err(ClientError::Http(_))));
+}
